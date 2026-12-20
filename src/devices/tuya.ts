@@ -1134,15 +1134,10 @@ const tzLocal = {
         },
     } satisfies Tz.Converter,
     led_control: {
-        key: ["brightness", "color", "color_temp", "transition"],
+        key: [...tz.on_off.key, "brightness", "color", "color_temp", "transition"],
         options: [exposes.options.color_sync()],
         convertSet: async (entity, _key, _value, meta) => {
             const newState: KeyValue = {};
-            // `state` is handled by `tz.on_off`, but zigbee2mqtt can call this converter before it while the light is still
-            // off. The light ignores `moveToLevel` and `moveToColorTemp` while off and the following `on` restores its
-            // previous brightness and color temperature, so turn it on with `moveToLevelWithOnOff`.
-            // https://github.com/Koenkk/zigbee-herdsman-converters/issues/14101
-            const turnOn = utils.isString(meta.message.state) && meta.message.state.toLowerCase() === "on";
 
             // The color mode encodes whether the light is using its white LEDs or its color LEDs
             let colorMode = meta.state.color_mode ?? colorModeLookup[ColorMode.ColorTemp];
@@ -1169,17 +1164,26 @@ const tzLocal = {
             // 255 is out of range and switches the light off
             const messageBrightness = "brightness" in meta.message ? Math.min(254, utils.toNumber(meta.message.brightness, "brightness")) : undefined;
 
-            if (colorMode === colorModeLookup[ColorMode.ColorTemp]) {
-                if (messageBrightness !== undefined) {
-                    await entity.command(
-                        "genLevelCtrl",
-                        turnOn && messageBrightness > 0 ? "moveToLevelWithOnOff" : "moveToLevel",
-                        {level: messageBrightness, transtime, optionsMask: 0, optionsOverride: 0},
-                        utils.getOptions(meta.mapped, entity),
-                    );
-                    newState.brightness = messageBrightness;
-                }
+            // Level Control only drives the white channel, so it cannot switch off RGB or a running effect.
+            const levelControl = colorMode === colorModeLookup[ColorMode.ColorTemp] && (meta.state.effect == null || meta.state.effect === "stop");
 
+            // Power is delegated to the standard converters: the light ignores moveToLevel and moveToColorTemp while
+            // off, and MoveToLevelWithOnOff also applies transitions and remembers the level before a fade-out.
+            // https://github.com/Koenkk/zigbee-herdsman-converters/issues/14101
+            if (meta.message.state != null && !levelControl) {
+                const result = await tz.on_off.convertSet(entity, "state", meta.message.state, meta);
+                if (result) Object.assign(newState, result.state);
+            }
+            const levelState = levelControl ? meta.message.state : null;
+            if (colorMode === colorModeLookup[ColorMode.ColorTemp] && (levelState != null || messageBrightness !== undefined)) {
+                const result = await tz.light_onoff_brightness.convertSet(entity, "brightness", messageBrightness, {
+                    ...meta,
+                    message: levelControl ? meta.message : {...meta.message, state: levelState},
+                });
+                if (result) Object.assign(newState, result.state);
+            }
+
+            if (colorMode === colorModeLookup[ColorMode.ColorTemp]) {
                 if ("color_temp" in meta.message) {
                     await entity.command(
                         "lightingColorCtrl",
@@ -1259,6 +1263,10 @@ const tzLocal = {
             return {state: newState};
         },
         convertGet: async (entity, key, meta) => {
+            if (key === "state") {
+                await tz.on_off.convertGet(entity, key, meta);
+                return;
+            }
             await entity.read("genLevelCtrl", ["currentLevel"]);
             await entity.read<"lightingColorCtrl", tuya.TuyaLightingColorCtrl>("lightingColorCtrl", [
                 "currentHue",
@@ -6020,7 +6028,6 @@ export const definitions: DefinitionWithExtend[] = [
                 {effects: tuya.lightEffects.color, lightConverter: tzLocal.led_control},
             ),
         ],
-        toZigbee: [tz.on_off],
         configure: (device, coordinatorEndpoint) => {
             device.getEndpoint(1).saveClusterAttributeKeyValue("lightingColorCtrl", {colorCapabilities: 29});
         },

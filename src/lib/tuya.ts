@@ -5419,10 +5419,13 @@ const tuyaModernExtend = {
             convertSet: async (entity, key, value, meta) => {
                 const converter = findConverter(key);
                 if (!converter?.convertSet) return;
-                const leave = isColorKey(key) && meta.state.effect !== undefined && meta.state.effect !== "stop";
-                if (leave) await leaveScene(entity, key === "color", meta.state);
+                // The custom converter can apply a color even when invoked for e.g. `state` or `brightness`.
+                let colorKey = isColorKey(key) ? key : undefined;
+                if (converter === lightConverter) colorKey = ["color", "color_temp", "color_temp_percent"].find((k) => k in meta.message);
+                const leave = colorKey !== undefined && meta.state.effect !== undefined && meta.state.effect !== "stop";
+                if (leave) await leaveScene(entity, colorKey === "color", meta.state);
                 const result = (await converter.convertSet(entity, key, value, meta)) || {};
-                return isColorKey(key) ? {...result, state: {...result.state, effect: "stop"}} : result;
+                return colorKey !== undefined ? {...result, state: {...result.state, effect: "stop"}} : result;
             },
             convertGet: async (entity, key, meta) => {
                 await findConverter(key)?.convertGet?.(entity, key, meta);

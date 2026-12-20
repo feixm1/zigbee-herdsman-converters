@@ -1265,22 +1265,26 @@ describe("lib/tuya", () => {
             const definition = await findByDevice(device);
             const endpoint = device.getEndpoint(1);
             const exposed = (definition.exposes as Definition["exposes"] & unknown[]).map((expose) => ("name" in expose ? expose.name : undefined));
-            const convertSet = async (key: string, value: unknown, state: KeyValueAny = {}) => {
+            const set = async (message: KeyValue, state: KeyValueAny = {}) => {
+                const key = Object.keys(message)[0];
                 const converter = definition.toZigbee.find((c) => c.key.includes(key));
-                return await converter.convertSet(endpoint, key, value, {
+                return await converter.convertSet(endpoint, key, message[key], {
                     device,
                     mapped: definition,
-                    message: {[key]: value},
+                    message: {...message},
                     options: {},
                     state,
                     endpoint_name: undefined,
                     publish: () => {},
                 });
             };
-            return {definition, endpoint, exposed, convertSet};
+            const convertSet = (key: string, value: unknown, state: KeyValueAny = {}) => set({[key]: value}, state);
+            return {definition, endpoint, exposed, convertSet, set};
         };
         const wzs5 = () => setup("TS0505B", "_TZB210_3zfp8mki");
         const wzs2 = () => setup("TS0502B", "_TZ3210_3fokyaq6");
+
+        afterEach(() => globalStore.clear());
 
         it("exposes effects after the light for WZS5 and WZS2", async () => {
             for (const {definition, exposed} of [await wzs5(), await wzs2()]) {
@@ -1334,7 +1338,68 @@ describe("lib/tuya", () => {
             );
             vi.mocked(endpoint.command).mockClear();
             await convertSet("brightness", 255, {color_mode: "color_temp"});
-            expect(endpoint.command).toHaveBeenCalledWith("genLevelCtrl", "moveToLevel", expect.objectContaining({level: 254}), expect.anything());
+            expect(endpoint.command).toHaveBeenCalledWith(
+                "genLevelCtrl",
+                "moveToLevelWithOnOff",
+                expect.objectContaining({level: 254}),
+                expect.anything(),
+            );
+        });
+
+        it.each([{message: {brightness: 25, transition: 10}}, {message: {state: "ON", brightness: 25, transition: 10}}])(
+            "transitions white brightness for $message",
+            async ({message}) => {
+                const {endpoint, set} = await wzs5();
+                const result = await set(message, {state: "OFF", color_mode: "color_temp"});
+
+                expect(endpoint.command).toHaveBeenCalledExactlyOnceWith(
+                    "genLevelCtrl",
+                    "moveToLevelWithOnOff",
+                    {level: 25, transtime: 100, optionsMask: 0, optionsOverride: 0},
+                    expect.anything(),
+                );
+                expect(result.state).toMatchObject({state: "ON", brightness: 25});
+            },
+        );
+
+        it("fades white off and restores the previous level when turned on", async () => {
+            const {endpoint, set} = await wzs5();
+            const off = await set({state: "OFF", transition: 10}, {state: "ON", brightness: 120, color_mode: "color_temp"});
+            expect(endpoint.command).toHaveBeenCalledExactlyOnceWith(
+                "genLevelCtrl",
+                "moveToLevelWithOnOff",
+                {level: 0, transtime: 100, optionsMask: 0, optionsOverride: 0},
+                expect.anything(),
+            );
+            expect(off.state.state).toStrictEqual("OFF");
+
+            vi.mocked(endpoint.command).mockClear();
+            const on = await set(
+                {state: "ON", transition: 10},
+                {state: "OFF", brightness: 0, color_mode: "color_temp", level_config: {on_level: "previous"}},
+            );
+            expect(endpoint.command).toHaveBeenCalledExactlyOnceWith(
+                "genLevelCtrl",
+                "moveToLevelWithOnOff",
+                {level: 120, transtime: 100, optionsMask: 0, optionsOverride: 0},
+                expect.anything(),
+            );
+            expect(on.state.state).toStrictEqual("ON");
+        });
+
+        it("dims RGB on the color channel without changing the white channel", async () => {
+            const {endpoint, set} = await wzs5();
+            await set({state: "ON", brightness: 127}, {state: "OFF", color_mode: "hs", color: {hue: 120, saturation: 90}});
+
+            expect(endpoint.command).toHaveBeenCalledTimes(2);
+            expect(endpoint.command).toHaveBeenNthCalledWith(1, "genOnOff", "on", {}, expect.anything());
+            expect(endpoint.command).toHaveBeenNthCalledWith(
+                2,
+                "lightingColorCtrl",
+                "tuyaMoveToHueAndSaturationBrightness2",
+                {brightness: 500, hue: 120, saturation: 900},
+                expect.anything(),
+            );
         });
 
         it("leaves the effect when a color is set", async () => {
@@ -1342,6 +1407,19 @@ describe("lib/tuya", () => {
             const result = await convertSet("color", {hue: 120, saturation: 100}, {effect: "rainbow"});
             expect(endpoint.command).toHaveBeenNthCalledWith(1, "lightingColorCtrl", "tuyaRgbMode", {enable: tuya.TuyaLightMode.Color});
             expect(result.state.effect).toStrictEqual("stop");
+        });
+
+        it("leaves the effect when color is set together with state and brightness", async () => {
+            const {endpoint, set} = await wzs5();
+            const result = await set({state: "ON", brightness: 100, color: {hue: 120, saturation: 100}}, {effect: "rainbow", color_mode: "hs"});
+            expect(endpoint.command).toHaveBeenNthCalledWith(1, "lightingColorCtrl", "tuyaRgbMode", {enable: tuya.TuyaLightMode.Color});
+            expect(result.state.effect).toStrictEqual("stop");
+        });
+
+        it("turns off with power commands while an effect is playing", async () => {
+            const {endpoint, set} = await wzs5();
+            await set({state: "OFF", transition: 10}, {state: "ON", color_mode: "color_temp", effect: "rainbow"});
+            expect(endpoint.command).toHaveBeenCalledExactlyOnceWith("genOnOff", "off", {}, expect.anything());
         });
 
         it("does not expose power on behavior and do not disturb for WZS5", async () => {
