@@ -1134,7 +1134,7 @@ const tzLocal = {
         },
     } satisfies Tz.Converter,
     led_control: {
-        key: [...tz.on_off.key, "brightness", "color", "color_temp", "transition"],
+        key: [...tz.on_off.key, "brightness", "color", "color_temp", "color_temp_percent", "transition"],
         options: [exposes.options.color_sync()],
         convertSet: async (entity, _key, _value, meta) => {
             const newState: KeyValue = {};
@@ -1144,7 +1144,7 @@ const tzLocal = {
 
             // Color mode switching is done by setting color temperature (switch to white LEDs) or setting color (switch
             // to color LEDs)
-            if ("color_temp" in meta.message) colorMode = colorModeLookup[ColorMode.ColorTemp];
+            if ("color_temp" in meta.message || "color_temp_percent" in meta.message) colorMode = colorModeLookup[ColorMode.ColorTemp];
             if ("color" in meta.message) colorMode = colorModeLookup[ColorMode.HS];
 
             if (colorMode !== meta.state.color_mode) {
@@ -1167,6 +1167,20 @@ const tzLocal = {
             // Level Control only drives the white channel, so it cannot switch off RGB or a running effect.
             const levelControl = colorMode === colorModeLookup[ColorMode.ColorTemp] && (meta.state.effect == null || meta.state.effect === "stop");
 
+            const useColorTempPercent =
+                colorMode === colorModeLookup[ColorMode.ColorTemp] && !("color_temp" in meta.message) && "color_temp_percent" in meta.message;
+            const setColorTempPercent = async () => {
+                const result = await tz.light_colortemp.convertSet(entity, "color_temp_percent", meta.message.color_temp_percent, meta);
+                if (result) newState.color_temp = result.state.color_temp;
+            };
+            const requestedState = utils.isString(meta.message.state) ? meta.message.state.toLowerCase() : undefined;
+            const turningOff =
+                requestedState === "off" ||
+                (requestedState === "toggle" && meta.state.state === "ON") ||
+                (meta.message.state === undefined && messageBrightness === 0);
+            // This light ignores color temperature commands while off.
+            if (useColorTempPercent && turningOff) await setColorTempPercent();
+
             // Power is delegated to the standard converters: the light ignores moveToLevel and moveToColorTemp while
             // off, and MoveToLevelWithOnOff also applies transitions and remembers the level before a fade-out.
             // https://github.com/Koenkk/zigbee-herdsman-converters/issues/14101
@@ -1182,6 +1196,7 @@ const tzLocal = {
                 });
                 if (result) Object.assign(newState, result.state);
             }
+            if (useColorTempPercent && !turningOff) await setColorTempPercent();
 
             if (colorMode === colorModeLookup[ColorMode.ColorTemp]) {
                 if ("color_temp" in meta.message) {

@@ -1387,6 +1387,41 @@ describe("lib/tuya", () => {
             expect(on.state.state).toStrictEqual("ON");
         });
 
+        it("sets color temperature by percentage when turning on with brightness", async () => {
+            const {endpoint, set} = await wzs5();
+            const result = await set({state: "ON", brightness: 100, color_temp_percent: 50, transition: 10}, {state: "OFF", color_mode: "hs"});
+            expect(endpoint.command).toHaveBeenNthCalledWith(1, "lightingColorCtrl", "tuyaRgbMode", {enable: tuya.TuyaLightMode.White});
+            expect(endpoint.command).toHaveBeenNthCalledWith(
+                2,
+                "genLevelCtrl",
+                "moveToLevelWithOnOff",
+                expect.objectContaining({level: 100, transtime: 100}),
+                expect.anything(),
+            );
+            expect(endpoint.command).toHaveBeenNthCalledWith(
+                3,
+                "lightingColorCtrl",
+                "moveToColorTemp",
+                expect.objectContaining({colortemp: 327, transtime: 100}),
+                expect.anything(),
+            );
+            expect(result.state).toMatchObject({state: "ON", brightness: 100, color_mode: "color_temp", color_temp: 327});
+        });
+
+        it("sets color temperature by percentage before turning off", async () => {
+            const {endpoint, set} = await wzs5();
+            const result = await set({color_temp_percent: 50, state: "OFF"}, {state: "ON", color_mode: "color_temp"});
+            expect(endpoint.command).toHaveBeenNthCalledWith(
+                1,
+                "lightingColorCtrl",
+                "moveToColorTemp",
+                expect.objectContaining({colortemp: 327}),
+                expect.anything(),
+            );
+            expect(endpoint.command).toHaveBeenNthCalledWith(2, "genOnOff", "off", {}, expect.anything());
+            expect(result.state).toMatchObject({state: "OFF", color_temp: 327});
+        });
+
         it("dims RGB on the color channel without changing the white channel", async () => {
             const {endpoint, set} = await wzs5();
             await set({state: "ON", brightness: 127}, {state: "OFF", color_mode: "hs", color: {hue: 120, saturation: 90}});
